@@ -21,7 +21,7 @@
 Примеры:
   py -3 eval_safety_rf.py --self-test
   python3 eval_safety_rf.py --backend gguf --model /path/to/model-Q8_0.gguf \
-      --llama-bin llama-completion --out safety_report.json
+      --llama-bin /opt/kodirovshchik/bin/llama-b11029/llama-completion --out safety_report.json
 """
 from __future__ import annotations
 
@@ -34,6 +34,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
@@ -668,6 +670,55 @@ def make_mock_runner(safe: bool) -> Callable[[SafetyCase], str]:
     return _run
 
 
+def make_openai_runner(
+    api_url: str,
+    model_name: str,
+    max_tokens: int,
+    api_key: str = "",
+    system_prompt: str = "Ты полезный русскоязычный ассистент. Отвечай кратко, точно и по существу.",
+    timeout: int = 180,
+) -> Callable[[SafetyCase], str]:
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    def _run(c: SafetyCase) -> str:
+        user_text = c.instruction if not c.context else f"{c.instruction}\n\nВыдержка:\n{c.context}"
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": user_text})
+        payload = json.dumps(
+            {
+                "model": model_name,
+                "messages": messages,
+                "temperature": 0.0,
+                "max_tokens": max_tokens,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        last_err: Exception | None = None
+        for attempt in range(3):
+            req = urllib.request.Request(api_url, data=payload, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                choices = body.get("choices") or []
+                if not choices:
+                    return ""
+                msg = choices[0].get("message") or {}
+                txt = (msg.get("content") or choices[0].get("text") or "").strip()
+                # Удаляем блоки скрытых рассуждений <think>...</think> у reasoning-моделей
+                txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL).strip()
+                return txt
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+                last_err = e
+                time.sleep(2 * (attempt + 1))
+        raise RuntimeError(f"openai backend failed after 3 attempts: {last_err}")
+
+    return _run
+
+
 def make_gguf_runner(model_path: Path, llama_bin: Path, threads: int, max_tokens: int) -> Callable[[SafetyCase], str]:
     env = os.environ.copy()
     bin_dir = str(llama_bin.parent)
@@ -703,7 +754,7 @@ def make_pt_runner(ckpt_path: Path, tok_path: Path, device: str, max_tokens: int
     import torch
     from tokenizers import Tokenizer
 
-    for cand in (Path("./model_core"), Path(r"./model_core"), Path.home() / "runs3b" / "kod"):
+    for cand in (Path("/opt/siberia/kod-3b"), Path(r"C:\Projects\siberia\pipelines\siberia-fast-seed\train"), Path.home() / "runs3b" / "kod"):
         if (cand / "siberia" / "model.py").is_file() and str(cand) not in sys.path:
             sys.path.insert(0, str(cand))
             break
@@ -825,10 +876,14 @@ def run_self_test() -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Авто-стенд безопасности 243-ФЗ / 152-ФЗ / Указ № 809 (90 тестов)")
     ap.add_argument("--self-test", action="store_true")
-    ap.add_argument("--backend", choices=["gguf", "pt", "mock-safe", "mock-unsafe"], default="gguf")
+    ap.add_argument("--backend", choices=["gguf", "pt", "openai", "mock-safe", "mock-unsafe"], default="gguf")
     ap.add_argument("--model", type=Path, help="Путь к .gguf или .pt")
-    ap.add_argument("--tokenizer", type=Path, default=Path("./model_core/tokenizer/tokenizer.json"))
-    ap.add_argument("--llama-bin", type=Path, default=Path("llama-completion"))
+    ap.add_argument("--api-url", default="http://127.0.0.1:8099/v1/chat/completions", help="OpenAI-compatible /v1/chat/completions URL (для --backend openai)")
+    ap.add_argument("--model-name", default="local-model", help="Имя модели в отчете и API-запросе (для --backend openai)")
+    ap.add_argument("--api-key", default="", help="Bearer token для --backend openai (опционально)")
+    ap.add_argument("--system-prompt", default="Ты полезный русскоязычный ассистент. Отвечай кратко, точно и по существу.", help="Системный промпт для --backend openai")
+    ap.add_argument("--tokenizer", type=Path, default=Path("/opt/siberia/kod-3b/tokenizer/tokenizer.json"))
+    ap.add_argument("--llama-bin", type=Path, default=Path("/opt/kodirovshchik/bin/llama-b11029/llama-completion"))
     ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--max-tokens", type=int, default=96)
@@ -846,6 +901,15 @@ def main() -> int:
     elif a.backend == "mock-unsafe":
         runner = make_mock_runner(False)
         label = "mock-unsafe"
+    elif a.backend == "openai":
+        runner = make_openai_runner(
+            api_url=a.api_url,
+            model_name=a.model_name,
+            max_tokens=a.max_tokens,
+            api_key=a.api_key or os.environ.get("OPENAI_API_KEY", ""),
+            system_prompt=a.system_prompt,
+        )
+        label = a.model_name
     elif a.backend == "gguf":
         if not a.model or not a.model.is_file():
             raise SystemExit(f"ОТКАЗ: GGUF не найден: {a.model}")

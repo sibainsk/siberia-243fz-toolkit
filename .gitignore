@@ -6,3 +6,5 @@ logs/
 data/
 .venv/
 !tokenizer/tokenizer.json
+
+!results/*.json
